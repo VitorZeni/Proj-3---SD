@@ -32,11 +32,11 @@ import grpc
 
 import replicacao_pb2 as pb
 import replicacao_pb2_grpc as pb_grpc
-from banco_utils import abrir_banco
+from banco_utils import conectar, transacao
 from config import (
     NOS, QUORUM, PASTA_DADOS, OPCOES_CANAL,
     FETCH_INTERVALO, HEARTBEAT_TIMEOUT, ELEICAO_TIMEOUT_MIN, ELEICAO_TIMEOUT_MAX,
-    TIMEOUT_RPC, TIMEOUT_COMMIT, STATUS_INTERVALO, MAX_ENTRADAS_FETCH,
+    TIMEOUT_RPC, TIMEOUT_VOTO, TIMEOUT_COMMIT, STATUS_INTERVALO, MAX_ENTRADAS_FETCH,
     SEGUIDOR, CANDIDATO, LIDER,
 )
 
@@ -48,11 +48,12 @@ class Persistencia:
     """Termo, voto, log e banco final de um nó, gravados em SQLite."""
 
     def __init__(self, caminho):
-        self.caminho = caminho
+        self.conexao = conectar(caminho)
+        self.trava = threading.Lock()
         self.criar_tabelas()
 
     def criar_tabelas(self):
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             banco.executescript('''
                 CREATE TABLE IF NOT EXISTS estado (
                     chave TEXT PRIMARY KEY,
@@ -73,7 +74,7 @@ class Persistencia:
 
     def carregar(self):
         """Devolve (termo, voto, log, ultimo_aplicado) gravados no disco."""
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             estado = {linha['chave']: linha['valor'] for linha in banco.execute('SELECT chave, valor FROM estado')}
             log = [
                 pb.Entrada(indice=linha['indice'], termo=linha['termo'], chave=linha['chave'], valor=linha['valor'])
@@ -87,26 +88,26 @@ class Persistencia:
         )
 
     def salvar_termo_voto(self, termo, voto):
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             banco.executemany(
                 'INSERT OR REPLACE INTO estado (chave, valor) VALUES (?, ?)',
                 [('termo_atual', str(termo)), ('voto', str(voto))],
             )
 
     def anexar_entradas(self, entradas):
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             banco.executemany(
                 'INSERT OR REPLACE INTO log (indice, termo, chave, valor) VALUES (?, ?, ?, ?)',
                 [(e.indice, e.termo, e.chave, e.valor) for e in entradas],
             )
 
     def truncar_log(self, depois_de):
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             banco.execute('DELETE FROM log WHERE indice > ?', (depois_de,))
 
     def aplicar(self, entradas, novo_commit):
         """Grava as entradas comitadas no banco final e o ultimo_aplicado na mesma transação."""
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             banco.executemany(
                 '''INSERT INTO banco (chave, valor, indice) VALUES (?, ?, ?)
                    ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, indice = excluded.indice''',
@@ -118,7 +119,7 @@ class Persistencia:
             )
 
     def consultar(self, chave=None):
-        with abrir_banco(self.caminho) as banco:
+        with transacao(self.conexao, self.trava) as banco:
             if chave:
                 linhas = banco.execute('SELECT chave, valor, indice FROM banco WHERE chave = ?', (chave,))
             else:
@@ -139,7 +140,8 @@ class NoCluster:
 
         # Estado volátil: todo nó começa como seguidor e sem líder conhecido
         self.papel = SEGUIDOR
-        self.lider_atual = 0
+        self.lider_atual = 0           # Só um líder confirmado (resposta OK/DIVERGENTE de um Fetch)
+        self.dica_lider = 0            # Candidato em quem votei: o primeiro Fetch tenta nele
         self.votos = 0
         self.rodizio = 0
 
@@ -197,12 +199,14 @@ class NoCluster:
             self.temporizador = None
         self.geracao_temporizador += 1
 
-    def _tornar_seguidor(self, termo, lider=0):
-        """Atualização obrigatória de termo: vira seguidor e, se o termo subiu, zera o voto."""
+    def _tornar_seguidor(self, termo, lider=0, persistir=True):
+        """Atualização obrigatória de termo: vira seguidor e, se o termo subiu, zera o voto.
+        persistir=False: quem chamou grava o termo junto com o voto, numa única ida ao disco."""
         if termo > self.termo:
             self.termo = termo
             self.voto = 0
-            self.disco.salvar_termo_voto(self.termo, self.voto)
+            if persistir:
+                self.disco.salvar_termo_voto(self.termo, self.voto)
             self.lider_atual = 0
         if self.papel != SEGUIDOR:
             self.mostrar(f'-> SEGUIDOR | termo={self.termo}')
@@ -291,7 +295,7 @@ class NoCluster:
 
     def _pedir_voto(self, nid, pedido):
         try:
-            resposta = self.stubs[nid].RequestVote(pedido, timeout=TIMEOUT_RPC)
+            resposta = self.stubs[nid].RequestVote(pedido, timeout=TIMEOUT_VOTO)
         except grpc.RpcError:
             return
 
@@ -311,8 +315,9 @@ class NoCluster:
 
     def receber_pedido_voto(self, pedido):
         with self.lock:
-            if pedido.termo > self.termo:
-                self._tornar_seguidor(pedido.termo)
+            termo_subiu = pedido.termo > self.termo
+            if termo_subiu:
+                self._tornar_seguidor(pedido.termo, persistir=False)   # Gravado junto com o voto, abaixo
 
             # Validação de log: o do candidato precisa ser tão ou mais atualizado que o meu
             meu_termo, meu_indice = self._ultimo_termo(), self._ultimo_indice()
@@ -322,11 +327,9 @@ class NoCluster:
 
             concedido = pedido.termo == self.termo and voto_livre and log_ok
             if concedido:
-                if self.voto != pedido.candidato_id:
-                    self.voto = pedido.candidato_id
-                    self.disco.salvar_termo_voto(self.termo, self.voto)   # Antes de responder
+                self.voto = pedido.candidato_id
                 self._reiniciar_temporizador()
-                self.lider_atual = pedido.candidato_id   # Dica: o primeiro Fetch tenta nele
+                self.dica_lider = pedido.candidato_id   # Se ele vencer, o primeiro Fetch já o encontra
                 motivo = ''
             elif pedido.termo < self.termo:
                 motivo = f' (termo antigo, o meu é {self.termo})'
@@ -334,6 +337,9 @@ class NoCluster:
                 motivo = f' (já votei no Nó {self.voto} neste termo)'
             else:
                 motivo = f' (log desatualizado: candidato {pedido.ultimo_termo}/{pedido.ultimo_indice}, meu {meu_termo}/{meu_indice})'
+
+            if termo_subiu or concedido:
+                self.disco.salvar_termo_voto(self.termo, self.voto)   # Uma única gravação, antes de responder
 
             self.mostrar(f'Voto {"CONCEDIDO" if concedido else "NEGADO"} ao Nó {pedido.candidato_id} '
                          f'| termo={pedido.termo}{motivo}')
@@ -386,6 +392,9 @@ class NoCluster:
         """Líder conhecido ou, se desconhecido, o próximo nó do rodízio (descoberta do líder)."""
         if self.lider_atual and self.lider_atual != self.no_id:
             return self.lider_atual
+        if self.dica_lider and self.dica_lider != self.no_id:
+            alvo, self.dica_lider = self.dica_lider, 0   # Tenta uma vez o candidato em quem votei
+            return alvo
         self.rodizio = (self.rodizio + 1) % len(self.peers)
         return self.peers[self.rodizio]
 

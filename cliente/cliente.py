@@ -98,7 +98,8 @@ def cmd_gravar(chave, valor):
             continue
 
         if resposta.status == pb.NAO_LIDER:
-            if resposta.lider_id and resposta.lider_id != alvo:
+            # Segue a indicação, a menos que aponte para um nó já tentado (informação desatualizada)
+            if resposta.lider_id and resposta.lider_id not in tentados:
                 print(f'  {resposta.mensagem}: redirecionando para o líder, Nó {resposta.lider_id}')
                 alvo = resposta.lider_id
             else:

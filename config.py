@@ -38,7 +38,9 @@ FETCH_INTERVALO     = 0.1       # Réplica pede dados ao líder a cada 100 ms
 HEARTBEAT_TIMEOUT   = 0.5       # Líder marca a réplica como inativa (cerca de 5 fetches perdidos)
 ELEICAO_TIMEOUT_MIN = 1.5       # Temporizador aleatório de cada réplica
 ELEICAO_TIMEOUT_MAX = 3.0
-TIMEOUT_RPC         = 0.3       # Deadline de cada chamada gRPC entre os nós
+TIMEOUT_RPC         = 0.3       # Deadline do Fetch entre os nós
+TIMEOUT_VOTO        = 1.0       # Deadline do RequestVote: quem vota grava em disco antes de responder,
+                                # e num HD isso pode passar de 0,3 s. Fica abaixo do ELEICAO_TIMEOUT_MIN
 TIMEOUT_COMMIT      = 5.0       # Quanto o líder espera o commit antes de responder PENDENTE
 STATUS_INTERVALO    = 5.0       # Linha periódica de status na janela do nó
 
